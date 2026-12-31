@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: telegram-final-video
+    runtime: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn -w 1 --threads 4 --timeout 300 --bind 0.0.0.0:$PORT app:app
+    healthCheckPath: /health
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: DEFAULT_CHAT_ID
+        sync: false
+      - key: WEBHOOK_API_KEY
+        generateValue: true

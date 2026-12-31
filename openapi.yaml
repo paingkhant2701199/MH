@@ -1,0 +1,91 @@
+openapi: 3.1.0
+info:
+  title: Telegram Final Video
+  version: 2.0.0
+servers:
+  - url: https://time-zu35.onrender.com
+security:
+  - bearerAuth: []
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+  schemas:
+    Job:
+      type: object
+      properties:
+        job_id: {type: string}
+        status: {type: string}
+        message_id: {type: [integer, 'null']}
+        detail: {type: string}
+  responses:
+    JobResult:
+      description: Only sent with a message_id means delivered.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Job'}
+paths:
+  /health:
+    get:
+      operationId: serviceHealth
+      security: []
+      responses:
+        '200': {description: Configuration present}
+        '503': {description: Missing configuration}
+  /upload:
+    post:
+      operationId: uploadFinalVideo
+      summary: Upload one MP4 to the configured destination
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [video]
+              properties:
+                video: {type: string, format: binary}
+                job_id: {type: string, minLength: 8, maxLength: 96}
+                caption: {type: string, maxLength: 1024}
+      responses:
+        '202': {$ref: '#/components/responses/JobResult'}
+        '200': {$ref: '#/components/responses/JobResult'}
+  /webhook:
+    post:
+      operationId: queueTelegramVideo
+      summary: Queue a single trusted direct MP4 URL or one supported legacy file reference
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              oneOf:
+                - required: [video_url]
+                - required: [openaiFileIdRefs]
+              properties:
+                video_url: {type: string, format: uri}
+                openaiFileIdRefs:
+                  description: One MP4 file created or selected in the conversation. Legacy Actions clients expand the file ID into a file object.
+                  type: array
+                  minItems: 1
+                  maxItems: 1
+                  items: {type: string}
+                chat_id: {type: string, description: Must match configured destination if supplied}
+                job_id: {type: string, minLength: 8, maxLength: 96}
+                caption: {type: string, maxLength: 1024}
+      responses:
+        '202': {$ref: '#/components/responses/JobResult'}
+        '200': {$ref: '#/components/responses/JobResult'}
+  /jobs/{job_id}:
+    get:
+      operationId: checkTelegramDelivery
+      parameters:
+        - name: job_id
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        '200': {$ref: '#/components/responses/JobResult'}
+        '404': {description: Unknown job. Check Telegram before re-sending.}

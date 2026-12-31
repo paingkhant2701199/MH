@@ -1,0 +1,5 @@
+-r requirements.txt
+mcp>=1.29,<2
+PyJWT[crypto]>=2.10,<3
+uvicorn>=0.35,<1
+a2wsgi>=1.10.11,<2
