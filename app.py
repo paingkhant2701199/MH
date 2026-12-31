@@ -23,6 +23,8 @@ app = Flask(__name__)
 TOKEN = os.getenv("BOT_TOKEN", "").strip()
 CHAT = os.getenv("DEFAULT_CHAT_ID", "").strip()
 KEY = os.getenv("WEBHOOK_API_KEY", "").strip()
+# Optional, independent credential for direct MP4 uploads. Only its digest is deployed.
+UPLOAD_DIGEST = os.getenv("VIDEO_UPLOAD_KEY_SHA256", "").strip().lower()
 BASE = (os.getenv("TELEGRAM_API_BASE") or "https://api.telegram.org/bot" + TOKEN).rstrip("/")
 LIMIT = int(os.getenv("MAX_VIDEO_BYTES", "50000000"))
 if not 1 <= LIMIT <= 2_000_000_000 or (urlsplit(BASE).hostname == "api.telegram.org" and LIMIT > 50_000_000):
@@ -184,8 +186,19 @@ def guard():
         return jsonify(error="Service not configured"),503
     auth=request.headers.get("Authorization","")
     supplied=auth[7:] if auth.startswith("Bearer ") else request.headers.get("X-API-Key","")
-    if not hmac.compare_digest(supplied.encode(),KEY.encode()):
+    if hmac.compare_digest(supplied.encode(),KEY.encode()):
+        return
+    if (len(supplied) < 32 or not re.fullmatch(r"[0-9a-f]{64}", UPLOAD_DIGEST)
+            or hmac.compare_digest(supplied.encode(), TOKEN.encode())
+            or not hmac.compare_digest(hashlib.sha256(supplied.encode()).hexdigest(), UPLOAD_DIGEST)):
         return jsonify(error="Unauthorized"),401
+    if request.endpoint=="job" and request.method=="GET":
+        return
+    if (request.path!="/upload" or request.method!="POST"
+            or request.mimetype!="multipart/form-data"):
+        return jsonify(error="Direct video upload only"),403
+    if request.form.getlist("chat_id") != [CHAT]:
+        return jsonify(error="Destination locked"),403
 
 @app.errorhandler(RequestEntityTooLarge)
 def too_big(_):
@@ -193,7 +206,7 @@ def too_big(_):
 
 @app.get("/health")
 def health():
-    return jsonify(status="ok" if ready() else "not_configured",version=2),200 if ready() else 503
+    return jsonify(status="ok" if ready() else "not_configured",version=3),200 if ready() else 503
 
 @app.get("/jobs/<jid>")
 def job(jid):
