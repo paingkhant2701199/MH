@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 
 import requests
 from requests_toolbelt import MultipartEncoder
-from flask import Flask, jsonify, request
+from flask import Flask, jsonify, request, g
 from werkzeug.exceptions import RequestEntityTooLarge
 
 app = Flask(__name__)
@@ -25,6 +25,7 @@ CHAT = os.getenv("DEFAULT_CHAT_ID", "").strip()
 KEY = os.getenv("WEBHOOK_API_KEY", "").strip()
 # Optional, independent credential for direct MP4 uploads. Only its digest is deployed.
 UPLOAD_DIGEST = os.getenv("VIDEO_UPLOAD_KEY_SHA256", "").strip().lower()
+UPLOAD_CHAT = os.getenv("VIDEO_UPLOAD_CHAT_ID", "").strip()
 BASE = (os.getenv("TELEGRAM_API_BASE") or "https://api.telegram.org/bot" + TOKEN).rstrip("/")
 LIMIT = int(os.getenv("MAX_VIDEO_BYTES", "50000000"))
 if not 1 <= LIMIT <= 2_000_000_000 or (urlsplit(BASE).hostname == "api.telegram.org" and LIMIT > 50_000_000):
@@ -104,7 +105,7 @@ def download(url, path):
                 raise Invalid("Video too large")
             copy_video(res.iter_content(262144),path)
 
-def deliver(jid,path,caption,url):
+def deliver(jid,path,caption,url,destination):
     attempted=False
     try:
         if url:
@@ -112,7 +113,7 @@ def deliver(jid,path,caption,url):
             download(url,path)
         mark(jid,"sending")
         with open(path,"rb") as f:
-            form=MultipartEncoder(fields={"chat_id":CHAT,"caption":caption,"supports_streaming":"true",
+            form=MultipartEncoder(fields={"chat_id":destination,"caption":caption,"supports_streaming":"true",
                 "video":("Final.mp4",f,"video/mp4")})
             attempted=True
             resp=requests.post(BASE+"/sendVideo",data=form,headers={"Content-Type":form.content_type},
@@ -121,7 +122,7 @@ def deliver(jid,path,caption,url):
         result=payload.get("result") or {}
         mid=result.get("message_id")
         if (resp.status_code==200 and payload.get("ok") is True and isinstance(mid,int)
-            and mid>0 and str(result.get("chat",{}).get("id"))==CHAT):
+            and mid>0 and str(result.get("chat",{}).get("id"))==destination):
             mark(jid,"sent",mid=mid)
         elif payload.get("ok") is False and 400<=resp.status_code<500:
             mark(jid,"failed","Telegram rejected request (HTTP %d)"%resp.status_code)
@@ -138,7 +139,7 @@ def deliver(jid,path,caption,url):
         finally:
             slots.release()
 
-def submit(jid,caption="",url=None,source=None):
+def submit(jid,caption="",url=None,source=None,*,upload_only=False):
     if not ready():
         return {"error":"Service not configured"},503
     if not isinstance(jid,str) or not re.fullmatch("[a-zA-Z0-9_-]{8,96}",jid):
@@ -147,6 +148,7 @@ def submit(jid,caption="",url=None,source=None):
         return {"error":"Invalid caption"},400
     if source is None and not allowed(url):
         return {"error":"Use an approved direct HTTPS download host or POST /upload"},400
+    destination = UPLOAD_CHAT if upload_only else CHAT
     with lock:
         prev=fetch(jid)
         if prev["status"]!="not_found":
@@ -164,7 +166,7 @@ def submit(jid,caption="",url=None,source=None):
     try:
         if source is not None:
             copy_video(iter(lambda:source.read(262144),b""),path)
-        pool.submit(deliver,jid,path,caption,url)
+        pool.submit(deliver,jid,path,caption,url,destination)
         handed_off=True
         return {"job_id":jid,"status":"queued"},202
     except Invalid as e:
@@ -192,12 +194,15 @@ def guard():
             or hmac.compare_digest(supplied.encode(), TOKEN.encode())
             or not hmac.compare_digest(hashlib.sha256(supplied.encode()).hexdigest(), UPLOAD_DIGEST)):
         return jsonify(error="Unauthorized"),401
+    if not re.fullmatch(r"-100[0-9]+", UPLOAD_CHAT):
+        return jsonify(error="Upload group not configured"),503
+    g.upload_only=True
     if request.endpoint=="job" and request.method=="GET":
         return
     if (request.path!="/upload" or request.method!="POST"
             or request.mimetype!="multipart/form-data"):
         return jsonify(error="Direct video upload only"),403
-    if request.form.getlist("chat_id") != [CHAT]:
+    if request.form.getlist("chat_id") != [UPLOAD_CHAT]:
         return jsonify(error="Destination locked"),403
 
 @app.errorhandler(RequestEntityTooLarge)
@@ -206,11 +211,24 @@ def too_big(_):
 
 @app.get("/health")
 def health():
-    return jsonify(status="ok" if ready() else "not_configured",version=3),200 if ready() else 503
+    return jsonify(status="ok" if ready() else "not_configured",version=4),200 if ready() else 503
+
+def storage_id(jid):
+    # Keep receipts separate even when both clients send an identical MP4.
+    if not getattr(g, "upload_only", False):
+        return jid
+    return "direct_" + hashlib.sha256((UPLOAD_CHAT+"|"+jid).encode()).hexdigest()
+
+def receipt(data,jid):
+    if "job_id" in data:
+        data = dict(data,job_id=jid)
+    return data
 
 @app.get("/jobs/<jid>")
 def job(jid):
-    data=fetch(jid)
+    if not re.fullmatch("[a-zA-Z0-9_-]{8,96}",jid):
+        return jsonify(status="not_found"),404
+    data=receipt(fetch(storage_id(jid)),jid)
     return jsonify(data),404 if data["status"]=="not_found" else 200
 
 @app.post("/upload")
@@ -236,7 +254,9 @@ def send():
             return jsonify(error="One video field required"),400
         source=files[0].stream
         url=None
-    if str(data.get("chat_id") or CHAT)!=CHAT:
+    upload_only = getattr(g,"upload_only",False)
+    destination = UPLOAD_CHAT if upload_only else CHAT
+    if str(data.get("chat_id") or destination)!=destination:
         return jsonify(error="Destination locked"),403
     jid=request.headers.get("Idempotency-Key") or data.get("job_id")
     if not jid:
@@ -248,7 +268,10 @@ def send():
             jid=digest.hexdigest()
         else:
             jid=hashlib.sha256(str(url).encode()).hexdigest()
-    return submit(jid,data.get("caption",""),url,source)
+    if not isinstance(jid,str) or not re.fullmatch("[a-zA-Z0-9_-]{8,96}",jid):
+        return jsonify(error="Invalid job_id"),400
+    result,code=submit(storage_id(jid),data.get("caption",""),url,source,upload_only=upload_only)
+    return receipt(result,jid),code
 
 if __name__=="__main__":
     app.run(host="0.0.0.0",port=int(os.getenv("PORT","5000")),debug=False)
