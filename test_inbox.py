@@ -27,6 +27,39 @@ def auth():
     assert r.json["chat_id"]=="12345" and r.json['method']=='sendMessage'
     return {"Authorization":"Bearer "+r.json['text'].split('MH-EDIT:')[1].split('<')[0]}
 class Test(unittest.TestCase):
+    def get_post(self, path, consent=True):
+        code=feed(text="https://t.me/"+path).json["text"].split("MH-EDIT:")[1].split("<")[0]
+        headers={"Authorization":"Bearer "+code}
+        if consent:
+            headers["X-MH-Forward"]="owner"
+        return c.post("/edit/source",headers=headers)
+    def test_link_source(self):
+        chat=response({"id":-1002345,"username":"Example"})
+        source=response({"chat":{"id":12345},"video":{"file_id":"mocksource","file_size":6}})
+        file=response({"file_path":"videos/file_4.mp4","file_size":6})
+        with patch("requests.post",side_effect=[chat,source,file,file]) as api,patch("requests.get") as download:
+            v=download.return_value.__enter__.return_value
+            v.status_code=200; v.iter_content.return_value=[b"abcxyz"]
+            self.assertEqual(self.get_post("example/51",False).json["kind"],"post")
+            api.assert_not_called()
+            for path in ["example/51","c/2345/51"]:
+                with self.get_post(path) as res:
+                    self.assertEqual(res.data,b"abcxyz")
+            self.assertEqual([x.args[0].split("/")[-1] for x in api.call_args_list],
+                             ["getChat","forwardMessage","getFile","getFile"])
+            self.assertEqual(api.call_args_list[1].kwargs["json"],
+                             dict(chat_id="12345",from_chat_id="-1002345",message_id=51,disable_notification=True))
+    def test_group_scope(self):
+        with patch("requests.post",return_value=response({"id":-1002345,"username":"Example"})) as api:
+            for path in ["othergroup/50","c/23450/51"]:
+                self.assertEqual(self.get_post(path).json["kind"],"post")
+            self.assertEqual(api.call_count,1)
+            self.assertTrue(api.call_args.args[0].endswith("/getChat"))
+    def test_forward_errors(self):
+        with patch("requests.post",side_effect=[response({"chat":{"id":12345},"video":{"file_id":"abc","file_size":20000001}}),response({"text":"not video"}),TimeoutError()]) as api:
+            for mid,status in [(52,413),(53,422),(54,502),(54,422)]:
+                self.assertEqual(self.get_post("c/2345/"+str(mid)).status_code,status)
+            self.assertEqual(api.call_count,3)
     def test_post_pass(self):
         for text,expected in [
            ("https://vt.tiktok.com/YSJafqBY5N/","https://vt.tiktok.com/YSJafqBY5N/"),
@@ -103,3 +136,4 @@ class Test(unittest.TestCase):
             self.assertEqual(state['status'],'existing_webhook')
             self.assertEqual(conn.call_count,1)
 if __name__=='__main__': unittest.main()
+

@@ -211,7 +211,7 @@ def too_big(_):
 
 @app.get("/health")
 def health():
-    return jsonify(status="ok" if ready() else "not_configured",version=5,inbox=inbox),200 if ready() else 503
+    return jsonify(status="ok" if ready() else "not_configured",version=6,inbox=inbox),200 if ready() else 503
 
 def storage_id(jid):
     # Keep receipts separate even when both clients send an identical MP4.
@@ -278,4 +278,5 @@ inbox=install(app,BASE,TOKEN,UPLOAD_CHAT,ready,submit,fetch,ROOT)
 
 if __name__=="__main__":
     app.run(host="0.0.0.0",port=int(os.getenv("PORT","5000")),debug=False)
+
 
