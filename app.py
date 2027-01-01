@@ -182,7 +182,7 @@ def submit(jid,caption="",url=None,source=None,*,upload_only=False):
 
 @app.before_request
 def guard():
-    if request.endpoint=="health":
+    if request.endpoint in {"health","incoming","instructions","source","result"}:
         return
     if not ready():
         return jsonify(error="Service not configured"),503
@@ -211,7 +211,7 @@ def too_big(_):
 
 @app.get("/health")
 def health():
-    return jsonify(status="ok" if ready() else "not_configured",version=4),200 if ready() else 503
+    return jsonify(status="ok" if ready() else "not_configured",version=5,inbox=inbox),200 if ready() else 503
 
 def storage_id(jid):
     # Keep receipts separate even when both clients send an identical MP4.
@@ -273,5 +273,9 @@ def send():
     result,code=submit(storage_id(jid),data.get("caption",""),url,source,upload_only=upload_only)
     return receipt(result,jid),code
 
+from inbox import install
+inbox=install(app,BASE,TOKEN,UPLOAD_CHAT,ready,submit,fetch,ROOT)
+
 if __name__=="__main__":
     app.run(host="0.0.0.0",port=int(os.getenv("PORT","5000")),debug=False)
+
