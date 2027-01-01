@@ -7,6 +7,15 @@ from flask import request, jsonify, send_file
 
 TTL=86400
 MAX_IN=20_000_000
+def select_video(media):
+    """Prefer the original. Only consider alternate Telegram encodes of this video."""
+    if media.get("file_size",0)<=MAX_IN:
+        return media
+    options=[q for q in (media.get("qualities") or []) if isinstance(q,dict)
+             and q.get("file_id") and isinstance(q.get("file_size"),int)
+             and 0<q["file_size"]<=MAX_IN]
+    return max(options,key=lambda q:(q.get("width",0)*q.get("height",0),q["file_size"]),default=None)
+
 def video_post(message):
     """Validate one post reference. Never request a user URL from the bot server."""
     urls=re.findall(r"https?://[^\s<>]+",message,flags=re.I)
@@ -108,14 +117,14 @@ def install(app, base, token, group, ready, submit, lookup, root):
             reply=("TikTok ဗီဒီယိုလင့်ခ် သို့မဟုတ် Telegram ပို့စ်လင့်ခ် တစ်ခုကို https:// နဲ့ ပို့ပါ။ "
                    "ဖွင့်ကြည့်ခွင့်မရှိတဲ့ ဗီဒီယိုဆိုရင် ဖိုင်ကို ဒီ Chat ထဲ တိုက်ရိုက် Forward လုပ်ပေးပါ။ "
                    "ဗီဒီယိုဖိုင်ဆို 20 MB အထိ လက်ခံပါတယ်။")
-        elif is_video and media.get("file_size",0)>MAX_IN:
-            reply="20 MB ထက်ကြီးနေပါတယ်။ Telegram မှာ ဗီဒီယိုအရွယ်အစားလျှော့ပြီး ပြန်ပို့ပါ။"
+        elif is_video and not select_video(media):
+            reply="20 MB အောက် ဖိုင်မတွေ့ပါ။ ဗီဒီယိုကို ဖိုင်အရွယ်အစား လျှော့ပြီး ပြန်ပို့ပါ။"
         else:
             payload={"uid":owner,"dest":group,"mid":msg["message_id"],"bot":bot}
             if post:
                 payload["post"]=post
             else:
-                payload["fid"]=file_id
+                payload["fid"]=select_video(media)["file_id"]
             code=cipher.encrypt(json.dumps(payload,separators=(",",":")).encode()).decode()
             lead="လင့်ခ် လက်ခံရပါပြီ။ ဗီဒီယိုယူလို့ရမရ ChatGPT မှာ စစ်ရပါမယ်။\n" if post else ""
             reply=(lead+"🎬 MH Edit • 24 နာရီအတွင်း ဒီစာကို ChatGPT ဆီပဲ ကူးပို့ပါ။ ကုဒ်ကို အခြားသူထံ မမျှဝေပါနဲ့။\n"
@@ -183,10 +192,14 @@ def install(app, base, token, group, ready, submit, lookup, root):
                 if (str((msg.get("chat") or {}).get("id"))==owner and media.get("file_id") and
                     (msg.get("video") or media.get("mime_type","").startswith("video/") or
                      media.get("file_name","").lower().endswith((".mp4",".mov",".m4v",".mkv",".webm")))):
-                    if media.get("file_size",0)>MAX_IN:
-                        record={"error":"File too large","status":413,"bytes":media["file_size"]}
+                    selected=select_video(media)
+                    if selected is None:
+                        record={"error":"No Telegram version within the download limit","status":413,
+                                "bytes":media["file_size"],"duration":media.get("duration"),
+                                "sizes":[v.get("file_size") for v in (media.get("qualities") or [])],
+                                "width":media.get("width"),"height":media.get("height")}
                     else:
-                        record={"fid":media["file_id"]}
+                        record={"fid":selected["file_id"]}
                 else:
                     record={"error":"No supported video in that post","status":422}
             finally:
