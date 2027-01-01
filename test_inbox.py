@@ -49,6 +49,23 @@ class Test(unittest.TestCase):
                              ["getChat","forwardMessage","getFile","getFile"])
             self.assertEqual(api.call_args_list[1].kwargs["json"],
                              dict(chat_id="12345",from_chat_id="-1002345",message_id=51,disable_notification=True))
+    def test_video_selection(self):
+        from inbox import select_video
+        media={"file_id":"full","file_size":65000000,"qualities":[
+            {"file_id":"large","file_size":21000000,"width":1080,"height":1920},
+            {"file_id":"medium","file_size":19000000,"width":720,"height":1280},
+            {"file_id":"small","file_size":9000000,"width":480,"height":854},
+            {"file_id":"unknown","width":1080,"height":1920}]}
+        self.assertEqual(select_video(media)["file_id"],"medium")
+        self.assertIsNone(select_video(dict(media,qualities=[])))
+        self.assertEqual(select_video(dict(media,file_size=20000000))["file_id"],"full")
+        with patch("requests.post",side_effect=[response({"chat":{"id":12345},"video":media}),
+                 response({"file_path":"videos/video.mp4","file_size":6})]) as api,patch("requests.get") as download:
+            v=download.return_value.__enter__.return_value
+            v.status_code=200;v.iter_content.return_value=[b"abcxyz"]
+            with self.get_post("c/2345/70") as res:
+                self.assertEqual(res.data,b"abcxyz")
+            self.assertEqual(api.call_args.kwargs["json"],{"file_id":"medium"})
     def test_group_scope(self):
         with patch("requests.post",return_value=response({"id":-1002345,"username":"Example"})) as api:
             for path in ["othergroup/50","c/23450/51"]:
