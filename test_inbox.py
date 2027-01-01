@@ -1,0 +1,75 @@
+import os,time,unittest,io,tempfile,hmac,hashlib,importlib
+from unittest.mock import patch,MagicMock
+from cryptography.fernet import Fernet
+temp=tempfile.TemporaryDirectory()
+os.environ.update(BOT_TOKEN="101:test",WEBHOOK_API_KEY="testkey",DEFAULT_CHAT_ID="999",VIDEO_UPLOAD_CHAT_ID="-1002345",VIDEO_UPLOAD_KEY_SHA256=hashlib.sha256(b"a"*40).hexdigest(),EDIT_OWNER_ID="12345",EDIT_PASS_KEY=Fernet.generate_key().decode(),EDIT_ORIGIN="https://example.onrender.com",EDIT_BOT_ID="101",JOB_DIR=temp.name)
+secret=hmac.new(os.environ['EDIT_PASS_KEY'].encode(),b'mh-telegram-inbox-v1',hashlib.sha256).hexdigest()
+def response(obj):
+    r=MagicMock(status_code=200)
+    r.json.return_value={"ok":True,"result":obj}
+    return r
+with patch("requests.post",side_effect=[response({"url":""}),response({"id":101,"username":"test"}),response(True),response({"url":"https://example.onrender.com/telegram/inbox"})]) as setup:
+    import app as svc
+    for i in range(100):
+        if svc.inbox.get('status')=='active':break
+        time.sleep(.01)
+    assert setup.call_count==4 and setup.call_args_list[2].kwargs["json"]["secret_token"]==secret
+c=svc.app.test_client()
+def feed(uid=12345,kind="private",size=1024,key=secret,doc=False):
+    media={"file_id":"mock-id","file_size":size,"file_name":"mock.mp4"}
+    m={"chat":{"id":uid,"type":kind},"from":{"id":uid},"message_id":123,"date":int(time.time()),"document" if doc else "video":media}
+    return c.post('/telegram/inbox',json={"message":m},headers={"X-Telegram-Bot-Api-Secret-Token":key})
+def auth():
+    r=feed()
+    assert r.json["chat_id"]=="12345" and r.json['method']=='sendMessage'
+    return {"Authorization":"Bearer "+r.json['text'].split('MH-EDIT:')[1].split('<')[0]}
+class Test(unittest.TestCase):
+    def test_authorization(self):
+        self.assertEqual(feed(key='bad').status_code,403)
+        self.assertEqual(feed(uid=23456).data,b'')
+        self.assertEqual(feed(kind="group").data,b'')
+        self.assertNotIn('MH-EDIT:',feed(size=20000001).json['text'])
+        self.assertIn('MH-EDIT:',feed(doc=True).json['text'])
+        h=auth()
+        for route in ['/edit/source','/edit/return']:
+            self.assertEqual(c.post(route,headers={"Authorization":h['Authorization']+"xx"}).status_code,401)
+            self.assertEqual(c.post(route,headers={'X-API-Key':'testkey'}).status_code,401)
+        with patch('time.time',return_value=time.time()+86460):
+            self.assertEqual(c.post('/edit/source',headers=h).status_code,401)
+        self.assertEqual(c.post('/upload',headers=h).status_code,401)
+    def test_fetch(self):
+        with patch('requests.post',return_value=response({'file_path':'videos/file_4.mp4','file_size':6})),patch('requests.get') as download:
+            v=download.return_value.__enter__.return_value
+            v.status_code=200;v.iter_content.return_value=[b"abc",b"xyz"]
+            res=c.post('/edit/source',headers=auth())
+            self.assertEqual(res.data,b'abcxyz')
+            self.assertIn('no-store',res.headers['Cache-Control'])
+            res.close()
+            v.iter_content.return_value=[b'short']
+            self.assertEqual(c.post('/edit/source',headers=auth()).status_code,502)
+    def test_return(self):
+        h=auth()
+        self.assertEqual(c.get('/edit/status',headers=h).status_code,404)
+        self.assertEqual(c.post('/edit/return',data={'chat_id':'xx'},headers=h).status_code,400)
+        with patch.object(svc.pool,'submit') as q:
+            for status in (202,200):
+                a=c.post('/edit/return',headers=h,data={'video':(io.BytesIO(b'1234ftyp'+b'x'*32),'a.mp4')})
+                self.assertEqual(a.status_code,status)
+            self.assertEqual(q.call_count,1)
+            self.assertEqual(q.call_args.args[-1],'-1002345')
+            self.assertEqual(c.get('/edit/status',headers=h).json['status'],'queued')
+    def test_old(self):
+        self.assertEqual(c.get('/health').json['inbox']['status'],'active')
+        self.assertEqual(c.post('/upload').status_code,401)
+        self.assertEqual(c.post('/webhook',headers={'X-API-Key':'testkey'},json={'video_url':'http://example.com'}).status_code,400)
+        self.assertEqual(c.get('/jobs/mockjob01',headers={'X-API-Key':'a'*40}).status_code,404)
+    def test_other_webhook(self):
+        with patch('requests.post',return_value=response({'url':'https://other.example/webhook'})) as conn:
+            import flask,inbox
+            state=inbox.install(flask.Flask('test2'),svc.BASE,svc.TOKEN,svc.UPLOAD_CHAT,svc.ready,svc.submit,svc.fetch,svc.ROOT)
+            for i in range(60):
+                if state['status']=='existing_webhook':break
+                time.sleep(.01)
+            self.assertEqual(state['status'],'existing_webhook')
+            self.assertEqual(conn.call_count,1)
+if __name__=='__main__': unittest.main()
