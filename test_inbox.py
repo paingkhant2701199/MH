@@ -15,15 +15,45 @@ with patch("requests.post",side_effect=[response({"url":""}),response({"id":101,
         time.sleep(.01)
     assert setup.call_count==4 and setup.call_args_list[2].kwargs["json"]["secret_token"]==secret
 c=svc.app.test_client()
-def feed(uid=12345,kind="private",size=1024,key=secret,doc=False):
+def feed(uid=12345,kind="private",size=1024,key=secret,doc=False,text=None):
     media={"file_id":"mock-id","file_size":size,"file_name":"mock.mp4"}
     m={"chat":{"id":uid,"type":kind},"from":{"id":uid},"message_id":123,"date":int(time.time()),"document" if doc else "video":media}
+    if text is not None:
+        del m['video']
+        m['text']=text
     return c.post('/telegram/inbox',json={"message":m},headers={"X-Telegram-Bot-Api-Secret-Token":key})
 def auth():
     r=feed()
     assert r.json["chat_id"]=="12345" and r.json['method']=='sendMessage'
     return {"Authorization":"Bearer "+r.json['text'].split('MH-EDIT:')[1].split('<')[0]}
 class Test(unittest.TestCase):
+    def test_post_pass(self):
+        for text,expected in [
+           ("https://vt.tiktok.com/YSJafqBY5N/","https://vt.tiktok.com/YSJafqBY5N/"),
+           ("edit https://www.tiktok.com/@mm.digital.shop/video/7724621314304052501?_r=1","https://www.tiktok.com/@mm.digital.shop/video/7724621314304052501"),
+           ("https://t.me/c/5986135743/50","https://t.me/c/5986135743/50"),
+           ("https://t.me/publicsample/23","https://t.me/publicsample/23")]:
+            with patch("requests.get") as get,patch("requests.post") as post:
+                r=feed(text=text)
+                self.assertIn("MH-EDIT:",r.json["text"])
+                self.assertNotIn(expected,r.json["text"])
+                code=r.json["text"].split('MH-EDIT:')[1].split('<')[0]
+                h={"Authorization":"Bearer "+code}
+                self.assertEqual(c.post("/edit/source",headers=h).json,{"kind":"post","url":expected})
+                self.assertEqual(c.get("/edit/status",headers=h).status_code,404)
+                get.assert_not_called()
+                post.assert_not_called()
+        with patch.object(svc.pool,'submit') as q:
+            res=c.post('/edit/return',headers=h,data={'video':(io.BytesIO(b'1234ftyp'+b'x'*32),'a.mp4')})
+            self.assertEqual(res.status_code,202)
+            self.assertEqual(q.call_args.args[-1],'-1002345')
+    def test_invalid_posts(self):
+        for bad in ["https://t.me/+invite","https://vt.tiktok.com.attacker.test/abcd",
+                    "http://vt.tiktok.com/example","https://t.me@invalid.example/name/1",
+                    "https://t.me/test/1 https://t.me/test/2","https://www.tiktok.com/@profile",
+                    "https://t.me/bot?start=1","/start"]:
+            self.assertNotIn("MH-EDIT:",feed(text=bad).json["text"])
+        self.assertEqual(feed(uid=23456,text="https://t.me/test/2").data,b'')
     def test_authorization(self):
         self.assertEqual(feed(key='bad').status_code,403)
         self.assertEqual(feed(uid=23456).data,b'')
