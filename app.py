@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 
 import requests
 from requests_toolbelt import MultipartEncoder
+from media_transport import LargeFiles, UPLOAD, MAX_BYTES
 from flask import Flask, jsonify, request, g
 from werkzeug.exceptions import RequestEntityTooLarge
 
@@ -27,8 +28,9 @@ KEY = os.getenv("WEBHOOK_API_KEY", "").strip()
 UPLOAD_DIGEST = os.getenv("VIDEO_UPLOAD_KEY_SHA256", "").strip().lower()
 UPLOAD_CHAT = os.getenv("VIDEO_UPLOAD_CHAT_ID", "").strip()
 BASE = (os.getenv("TELEGRAM_API_BASE") or "https://api.telegram.org/bot" + TOKEN).rstrip("/")
-LIMIT = int(os.getenv("MAX_VIDEO_BYTES", "50000000"))
-if not 1 <= LIMIT <= 2_000_000_000 or (urlsplit(BASE).hostname == "api.telegram.org" and LIMIT > 50_000_000):
+media = LargeFiles(TOKEN, UPLOAD_CHAT)
+LIMIT = int(os.getenv("MAX_VIDEO_BYTES", str(MAX_BYTES if media.enabled else UPLOAD)))
+if not 1 <= LIMIT <= MAX_BYTES or (not media.enabled and urlsplit(BASE).hostname == "api.telegram.org" and LIMIT > UPLOAD):
     raise ValueError("Check MAX_VIDEO_BYTES and TELEGRAM_API_BASE")
 ROOT = Path(os.getenv("JOB_DIR") or tempfile.mkdtemp(prefix="tg-jobs-"))
 ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -83,7 +85,7 @@ def copy_video(stream, target):
             total+=len(chunk)
             if total>LIMIT:
                 raise Invalid("Video too large")
-            if time.monotonic()-start>240:
+            if time.monotonic()-start>3600:
                 raise Invalid("Transfer timed out")
             out.write(chunk)
     with open(target,"rb") as v:
@@ -112,6 +114,13 @@ def deliver(jid,path,caption,url,destination):
             mark(jid,"downloading")
             download(url,path)
         mark(jid,"sending")
+        if path.stat().st_size > UPLOAD and media.enabled:
+            def sending():
+                nonlocal attempted
+                attempted = True
+            mid = media.send(destination, path, caption, sending)
+            mark(jid,"sent",mid=mid)
+            return
         with open(path,"rb") as f:
             form=MultipartEncoder(fields={"chat_id":destination,"caption":caption,"supports_streaming":"true",
                 "video":("Final.mp4",f,"video/mp4")})
@@ -132,7 +141,7 @@ def deliver(jid,path,caption,url,destination):
         mark(jid,"failed",str(e))
     except Exception:
         mark(jid,"unknown" if attempted else "failed",
-             "Check Telegram before resending" if attempted else "File download failed")
+             "Check Telegram before resending" if attempted else "File transfer failed. Check connection and group permissions")
     finally:
         try:
             path.unlink(missing_ok=True)
@@ -146,6 +155,8 @@ def submit(jid,caption="",url=None,source=None,*,upload_only=False):
         return {"error":"Use an 8-96 character job_id (letters, digits, _ or -)"},400
     if not isinstance(caption,str) or len(caption)>1024:
         return {"error":"Invalid caption"},400
+    if not caption.strip():
+        caption = "🎬 MH Edit • တည်းဖြတ်ပြီး ဗီဒီယို"
     if source is None and not allowed(url):
         return {"error":"Use an approved direct HTTPS download host or POST /upload"},400
     destination = UPLOAD_CHAT if upload_only else CHAT
@@ -211,7 +222,7 @@ def too_big(_):
 
 @app.get("/health")
 def health():
-    return jsonify(status="ok" if ready() else "not_configured",version=7,inbox=inbox),200 if ready() else 503
+    return jsonify(status="ok" if ready() else "not_configured",version=8,inbox=inbox,media=media.state,upload_bytes=LIMIT),200 if ready() else 503
 
 def storage_id(jid):
     # Keep receipts separate even when both clients send an identical MP4.
@@ -274,9 +285,7 @@ def send():
     return receipt(result,jid),code
 
 from inbox import install
-inbox=install(app,BASE,TOKEN,UPLOAD_CHAT,ready,submit,fetch,ROOT)
+inbox=install(app,BASE,TOKEN,UPLOAD_CHAT,ready,submit,fetch,ROOT,media,LIMIT)
 
 if __name__=="__main__":
     app.run(host="0.0.0.0",port=int(os.getenv("PORT","5000")),debug=False)
-
-
